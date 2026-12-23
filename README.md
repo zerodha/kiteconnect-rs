@@ -72,6 +72,39 @@ println!("{:?}", kite.holdings().request()); // the request, not sent (secrets r
 
 `.response()` sends the request and returns the HTTP status, content type, and body as is. `kite.call(Request::get("/path"))` reaches an endpoint the crate does not wrap.
 
+## Custom HTTP client
+
+Pass a `reqwest::Client` to reuse a connection pool or configure proxies, DNS and redirects for all REST calls. The WebSocket ticker connects separately.
+
+```sh
+cargo add reqwest@0.13 --no-default-features
+```
+
+```rust
+use kiteconnect::KiteConnect;
+use std::time::Duration;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let http_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
+        .build()?;
+
+    let _kite = KiteConnect::builder("your_api_key")
+        .http_client(http_client)
+        .build()?;
+    Ok(())
+}
+```
+
+The built-in client allows 15 seconds per request, 10 seconds to connect and 120 seconds for public instrument downloads. With a custom client, only its timeouts apply. In this example even downloads have a 15-second limit. Setting both `http_client` and `timeout` on the Kite builder makes `build()` return `Error::InvalidInput`.
+
+Kite's request headers and headers set with `.header()` take precedence over client defaults. Keep credentials out of default headers and cookie stores, since these can also reach public endpoints. Keep TLS verification enabled and avoid automatic retries of order writes.
+
+Use a trusted client and avoid logging request URLs or headers in callbacks. Session URLs can contain tokens. If a custom redirect policy returns an error, the SDK reports `Error::Transport` with a generic cause to keep those URLs out of diagnostics.
+
 ## Ticker
 
 ```rust,no_run
