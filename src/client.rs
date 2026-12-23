@@ -24,6 +24,7 @@ pub struct KiteConnect {
 
 struct Inner {
     http: reqwest::Client,
+    download_timeout: Option<Duration>,
     base_url: Url,
     api_key: String,
     user_agent: String,
@@ -44,7 +45,8 @@ pub struct KiteConnectBuilder {
     api_key: String,
     access_token: Option<AccessToken>,
     base_url: String,
-    timeout: Duration,
+    http_client: Option<reqwest::Client>,
+    timeout: Option<Duration>,
     app_name: Option<String>,
     user_agent: Option<String>,
     headers: Vec<(String, String)>,
@@ -61,11 +63,26 @@ impl KiteConnectBuilder {
         self.base_url = url.into();
         self
     }
-    /// Sets the whole-request timeout for REST calls (default 15 seconds).
+    /// Sets the whole-request timeout for the built-in REST client (default 15 seconds).
+    /// Public instrument downloads keep their separate 120-second timeout.
+    /// Cannot be combined with [`Self::http_client`].
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = Some(timeout);
         self
     }
+
+    /// Uses this client for all REST calls, including instrument downloads.
+    /// The WebSocket ticker is unaffected.
+    ///
+    /// Configure timeouts on the client instead of calling [`Self::timeout`].
+    /// Kite request headers and [`Self::header`] take precedence over client
+    /// defaults. Avoid default credentials such as `Authorization` or cookies,
+    /// which the client could send on unauthenticated requests.
+    pub fn http_client(mut self, client: reqwest::Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
     /// Sets an app name that the User-Agent puts before `kiteconnect-rs/<version>`.
     pub fn app_name(mut self, name: impl Into<String>) -> Self {
         self.app_name = Some(name.into());
@@ -88,8 +105,9 @@ impl KiteConnectBuilder {
     ///
     /// # Errors
     /// Returns an error if the API key is blank or invalid as an HTTP header,
-    /// the base URL is invalid or contains credentials or a path, or the HTTP
-    /// client cannot be initialized, or a header name or value is invalid.
+    /// the base URL is invalid or contains credentials or a path, a header name
+    /// or value is invalid, the HTTP client cannot be initialized, or both
+    /// [`Self::http_client`] and [`Self::timeout`] are set.
     pub fn build(self) -> Result<KiteConnect> {
         validate(
             &self.api_key,
@@ -127,16 +145,26 @@ impl KiteConnectBuilder {
                 headers.insert(name, value);
             }
         }
-        let http = reqwest::Client::builder()
-            .user_agent(&user_agent)
-            .default_headers(headers.clone())
-            .timeout(self.timeout)
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(transport_error)?;
+        let (http, download_timeout) = match (self.http_client, self.timeout) {
+            (Some(_), Some(_)) => {
+                return Err(Error::InvalidInput(
+                    "cannot combine http_client and timeout",
+                ));
+            }
+            (Some(client), None) => (client, None),
+            (None, timeout) => {
+                let client = reqwest::Client::builder()
+                    .timeout(timeout.unwrap_or(API_TIMEOUT))
+                    .connect_timeout(Duration::from_secs(10))
+                    .build()
+                    .map_err(transport_error)?;
+                (client, Some(DOWNLOAD_TIMEOUT))
+            }
+        };
         Ok(KiteConnect {
             inner: Arc::new(Inner {
                 http,
+                download_timeout,
                 base_url,
                 api_key: self.api_key,
                 user_agent,
@@ -154,7 +182,8 @@ impl KiteConnect {
             api_key: api_key.into(),
             access_token: None,
             base_url: DEFAULT_BASE_URL.to_string(),
-            timeout: API_TIMEOUT,
+            http_client: None,
+            timeout: None,
             app_name: None,
             user_agent: None,
             headers: Vec::new(),
@@ -201,18 +230,20 @@ impl KiteConnect {
         let public = path == "instruments"
             || path == "mf/instruments"
             || (path.starts_with("instruments/") && !path.starts_with("instruments/historical/"));
-        let mut http_request = self
-            .inner
-            .http
+        let http = &self.inner.http;
+        let mut http_request = http
             .request(
                 request.method().clone(),
                 build_url_with(&self.inner.base_url, request.path())?,
             )
             .header(ACCEPT, "application/json")
+            .header(USER_AGENT, self.inner.user_agent.as_str())
             .header("X-Kite-Version", request.kite_version_header())
             .query(request.query_pairs());
         if public {
-            http_request = http_request.timeout(DOWNLOAD_TIMEOUT);
+            if let Some(timeout) = self.inner.download_timeout {
+                http_request = http_request.timeout(timeout);
+            }
         } else if let Some(token) = &self.access_token {
             let mut auth =
                 HeaderValue::from_str(&format!("token {}:{}", self.api_key(), token.expose()))
@@ -227,7 +258,15 @@ impl KiteConnect {
             Body::Form(form) => http_request.form(form),
             Body::Json(value) => http_request.json(value),
         };
-        let response = http_request.send().await.map_err(transport_error)?;
+        let mut http_request = http_request.build().map_err(transport_error)?;
+        // Fill only missing headers, preserving the body's Content-Type and Kite headers.
+        for (name, value) in &self.inner.headers {
+            http_request
+                .headers_mut()
+                .entry(name)
+                .or_insert(value.clone());
+        }
+        let response = http.execute(http_request).await.map_err(transport_error)?;
         if !response.status().is_success() {
             return Err(error_from_response(response).await);
         }
@@ -298,6 +337,180 @@ mod tests {
             .app_name(TEST_USER_AGENT)
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn http_client_and_timeout_conflict_in_either_order() {
+        let http = reqwest::Client::new();
+        for builder in [
+            KiteConnect::builder("key")
+                .timeout(API_TIMEOUT)
+                .http_client(http.clone()),
+            KiteConnect::builder("key")
+                .http_client(http)
+                .timeout(API_TIMEOUT),
+        ] {
+            assert!(matches!(builder.build(), Err(Error::InvalidInput(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_http_client_routes_typed_raw_and_response_calls() {
+        let server = httpmock::MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.path("/portfolio/holdings")
+                    .header("x-client", "injected")
+                    .header("x-extra", "sdk")
+                    .header("user-agent", expected_user_agent())
+                    .header("authorization", "token key:token")
+                    .header_not("authorization", "client")
+                    .header("x-kite-version", "3");
+                then.json_body(json!({"status":"success", "data":[]}));
+            })
+            .await;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-client", HeaderValue::from_static("injected"));
+        headers.insert("x-extra", HeaderValue::from_static("client"));
+        headers.insert("x-kite-version", HeaderValue::from_static("client"));
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("client"));
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("kite.invalid", *server.address())
+            .user_agent("client")
+            .default_headers(headers)
+            .build()
+            .unwrap();
+        let client = KiteConnect::builder("key")
+            .http_client(http)
+            .base_url(format!("http://kite.invalid:{}", server.port()))
+            .access_token(AccessToken::new("token").unwrap())
+            .app_name(TEST_USER_AGENT)
+            .header("X-Extra", "sdk")
+            .build()
+            .unwrap();
+
+        assert!(!format!("{client:?}").contains("injected"));
+        assert!(!client.ticker().headers.contains_key("x-client"));
+        assert!(client.holdings().await.unwrap().is_empty());
+        assert_eq!(client.clone().holdings().raw().await.unwrap(), json!([]));
+        client
+            .call(Request::get("/portfolio/holdings"))
+            .response()
+            .await
+            .unwrap();
+        mock.assert_calls_async(3).await;
+    }
+
+    #[tokio::test]
+    async fn request_headers_take_precedence_over_extra_headers() {
+        let server = httpmock::MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.path("/form")
+                    .header("accept", "application/json")
+                    .header_not("accept", "text/plain")
+                    .header_not("content-type", "text/plain")
+                    .header("content-type", "application/x-www-form-urlencoded");
+                then.status(200);
+            })
+            .await;
+        let builder = || {
+            KiteConnect::builder("key")
+                .base_url(server.base_url())
+                .header("Accept", "text/plain")
+                .header("Content-Type", "text/plain")
+        };
+        for builder in [builder(), builder().http_client(reqwest::Client::new())] {
+            builder
+                .build()
+                .unwrap()
+                .call(Request::post("/form").form([("field", "value")]))
+                .response()
+                .await
+                .unwrap();
+        }
+        mock.assert_calls_async(2).await;
+    }
+
+    #[tokio::test]
+    async fn custom_http_client_controls_redirects() {
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.path("/user/profile");
+                then.status(302).header("Location", "/target");
+            })
+            .await;
+        let target = server
+            .mock_async(|when, then| {
+                when.path("/target");
+                then.status(200);
+            })
+            .await;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let client = KiteConnect::builder("key")
+            .http_client(http)
+            .base_url(server.base_url())
+            .build()
+            .unwrap();
+        let err = client.profile().response().await.unwrap_err();
+        assert!(matches!(err, Error::Http { status: 302, .. }));
+        target.assert_calls_async(0).await;
+
+        connect_client(&server.base_url())
+            .profile()
+            .response()
+            .await
+            .unwrap();
+        target.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn custom_http_client_timeout_also_applies_to_public_downloads() {
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.path("/instruments").header_missing("authorization");
+                then.delay(Duration::from_millis(400))
+                    .body("instrument_token\n1\n");
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.path("/user/profile");
+                then.delay(Duration::from_millis(400)).status(200);
+            })
+            .await;
+        let timeout = Duration::from_millis(100);
+        let http = reqwest::Client::builder().timeout(timeout).build().unwrap();
+        let builder = || {
+            KiteConnect::builder("key")
+                .base_url(server.base_url())
+                .access_token(AccessToken::new("token").unwrap())
+        };
+        let custom = builder().http_client(http).build().unwrap();
+        let builtin = builder().timeout(timeout).build().unwrap();
+        for err in [
+            custom.instruments().response().await.unwrap_err(),
+            custom
+                .call(Request::get("/user/profile?access_token=SENTINEL"))
+                .response()
+                .await
+                .unwrap_err(),
+            builtin.profile().response().await.unwrap_err(),
+        ] {
+            let Error::Transport(source) = err else {
+                panic!("expected a transport error");
+            };
+            let source = source.downcast_ref::<reqwest::Error>().unwrap();
+            assert!(source.is_timeout());
+            assert!(source.url().is_none());
+        }
+        builtin.instruments().response().await.unwrap();
     }
 
     #[tokio::test]
