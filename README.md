@@ -103,6 +103,8 @@ The built-in client allows 15 seconds per request, 10 seconds to connect and 120
 
 Kite's request headers and headers set with `.header()` take precedence over client defaults. Keep credentials out of default headers and cookie stores, since these can also reach public endpoints. Keep TLS verification enabled and avoid automatic retries of order writes.
 
+Use a trusted client and avoid logging request URLs or headers in callbacks. Session URLs can contain tokens. If a custom redirect policy returns an error, the SDK reports `Error::Transport` with a generic cause to keep those URLs out of diagnostics.
+
 ## Ticker
 
 ```rust,no_run

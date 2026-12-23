@@ -24,7 +24,7 @@ pub struct KiteConnect {
 
 struct Inner {
     http: reqwest::Client,
-    download_timeout: Option<Duration>,
+    uses_custom_http_client: bool,
     base_url: Url,
     api_key: String,
     user_agent: String,
@@ -77,7 +77,9 @@ impl KiteConnectBuilder {
     /// Configure timeouts on the client instead of calling [`Self::timeout`].
     /// Kite request headers and [`Self::header`] take precedence over client
     /// defaults. Avoid default credentials such as `Authorization` or cookies,
-    /// which the client could send on unauthenticated requests.
+    /// which the client could send on unauthenticated requests. Redirect
+    /// policy errors are reported without their original cause, which may
+    /// contain a URL with session credentials.
     pub fn http_client(mut self, client: reqwest::Client) -> Self {
         self.http_client = Some(client);
         self
@@ -145,26 +147,24 @@ impl KiteConnectBuilder {
                 headers.insert(name, value);
             }
         }
-        let (http, download_timeout) = match (self.http_client, self.timeout) {
+        let uses_custom_http_client = self.http_client.is_some();
+        let http = match (self.http_client, self.timeout) {
             (Some(_), Some(_)) => {
                 return Err(Error::InvalidInput(
                     "cannot combine http_client and timeout",
                 ));
             }
-            (Some(client), None) => (client, None),
-            (None, timeout) => {
-                let client = reqwest::Client::builder()
-                    .timeout(timeout.unwrap_or(API_TIMEOUT))
-                    .connect_timeout(Duration::from_secs(10))
-                    .build()
-                    .map_err(transport_error)?;
-                (client, Some(DOWNLOAD_TIMEOUT))
-            }
+            (Some(client), None) => client,
+            (None, timeout) => reqwest::Client::builder()
+                .timeout(timeout.unwrap_or(API_TIMEOUT))
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .map_err(transport_error)?,
         };
         Ok(KiteConnect {
             inner: Arc::new(Inner {
                 http,
-                download_timeout,
+                uses_custom_http_client,
                 base_url,
                 api_key: self.api_key,
                 user_agent,
@@ -241,8 +241,8 @@ impl KiteConnect {
             .header("X-Kite-Version", request.kite_version_header())
             .query(request.query_pairs());
         if public {
-            if let Some(timeout) = self.inner.download_timeout {
-                http_request = http_request.timeout(timeout);
+            if !self.inner.uses_custom_http_client {
+                http_request = http_request.timeout(DOWNLOAD_TIMEOUT);
             }
         } else if let Some(token) = &self.access_token {
             let mut auth =
@@ -266,7 +266,14 @@ impl KiteConnect {
                 .entry(name)
                 .or_insert(value.clone());
         }
-        let response = http.execute(http_request).await.map_err(transport_error)?;
+        let response = http.execute(http_request).await.map_err(|error| {
+            // without_url() cannot remove URLs embedded in a redirect policy's error.
+            if self.inner.uses_custom_http_client && error.is_redirect() {
+                Error::Transport("HTTP redirect failed".into())
+            } else {
+                transport_error(error)
+            }
+        })?;
         if !response.status().is_success() {
             return Err(error_from_response(response).await);
         }
@@ -467,6 +474,70 @@ mod tests {
             .await
             .unwrap();
         target.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn custom_redirect_errors_do_not_expose_session_tokens() {
+        let server = httpmock::MockServer::start_async().await;
+        let redirect = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::DELETE).path("/session/token");
+                then.status(307)
+                    .header("Location", "/next?code=SENTINEL-destination");
+            })
+            .await;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                let from = attempt.previous().last().unwrap();
+                let message = format!("blocked redirect from {from} to {}", attempt.url());
+                attempt.error(message)
+            }))
+            .build()
+            .unwrap();
+        let client = KiteConnect::builder("key")
+            .http_client(http)
+            .base_url(server.base_url())
+            .access_token(AccessToken::new("SENTINEL-access").unwrap())
+            .build()
+            .unwrap();
+        let refresh = crate::RefreshToken::new("SENTINEL-refresh").unwrap();
+        for call in [
+            client.invalidate_access_token(),
+            client.invalidate_refresh_token(&refresh),
+        ] {
+            let err = call.await.unwrap_err();
+            assert!(matches!(err, Error::Transport(_)));
+            let mut cause = Some(&err as &dyn std::error::Error);
+            while let Some(error) = cause {
+                assert!(!format!("{error} {error:?} {error:#?}").contains("SENTINEL"));
+                cause = error.source();
+            }
+        }
+        redirect.assert_calls_async(2).await;
+    }
+
+    #[tokio::test]
+    async fn built_in_redirect_errors_keep_the_url_free_reqwest_source() {
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.path("/loop");
+                then.status(302)
+                    .header("Location", "/loop?access_token=SENTINEL");
+            })
+            .await;
+        let err = connect_client(&server.base_url())
+            .call(Request::get("/loop"))
+            .response()
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:?}").contains("SENTINEL"));
+        let Error::Transport(source) = err else {
+            panic!("expected a transport error");
+        };
+        let source = source.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(source.is_redirect());
+        assert!(source.url().is_none());
     }
 
     #[tokio::test]
