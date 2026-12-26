@@ -207,6 +207,10 @@ impl std::fmt::Display for ErrorKind {
 pub(crate) async fn error_from_response(response: reqwest::Response) -> Error {
     let status = response.status().as_u16();
     let path = response.url().path().to_string();
+    // A redirect is not Kite's answer, whatever its body says.
+    if response.status().is_redirection() {
+        return Error::Http { status, path };
+    }
     let mitigated = response.headers().contains_key("cf-mitigated");
     let ray = response
         .headers()
