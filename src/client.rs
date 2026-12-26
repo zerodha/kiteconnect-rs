@@ -127,7 +127,10 @@ impl KiteConnectBuilder {
                 headers.insert(name, value);
             }
         }
+        // Kite's API never redirects. Following a redirect would send the request body to
+        // another host, or turn a write into a GET.
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(&user_agent)
             .default_headers(headers.clone())
             .timeout(self.timeout)
@@ -426,6 +429,45 @@ mod tests {
             .unwrap();
 
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_an_error_and_is_not_followed() {
+        for status in [301, 302, 303, 307, 308] {
+            let other = httpmock::MockServer::start_async().await;
+            let followed = other
+                .mock_async(|when, then| {
+                    when.any_request();
+                    then.status(200).body(success(&json!(true)));
+                })
+                .await;
+            let server = httpmock::MockServer::start_async().await;
+            let first = server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::POST).path("/orders/regular");
+                    then.status(status)
+                        .header("location", other.url("/orders/regular"))
+                        .json_body(json!({
+                            "status": "error",
+                            "message": "moved",
+                            "error_type": "InputException"
+                        }));
+                })
+                .await;
+
+            let err = connect_client(&server.base_url())
+                .call(Request::post("/orders/regular").form([("quantity", "1")]))
+                .raw()
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(&err, Error::Http { status: got, path } if *got == status && path == "/orders/regular"),
+                "HTTP {status}: {err:?}"
+            );
+            first.assert_async().await;
+            followed.assert_calls_async(0).await;
+        }
     }
 
     fn expected_user_agent() -> String {
