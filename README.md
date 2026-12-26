@@ -70,7 +70,9 @@ println!("{:?}", kite.holdings().request()); // the request, not sent (secrets r
 # }
 ```
 
-`.response()` sends the request and returns the HTTP status, content type, and body as is. `kite.call(Request::get("/path"))` reaches an endpoint the crate does not wrap.
+`.response()` returns the HTTP status, content type, optional `ETag` and body. `kite.call(Request::get("/path"))` reaches an endpoint the crate does not wrap.
+
+For endpoints that send an `ETag`, `let (orders, tag) = kite.orders().with_etag().await?;` gives you both the decoded orders and the optional tag. If you have a tag, use `kite.orders().if_none_match(tag).with_etag().await` on the next read. Reuse the saved orders on `Err(Error::Http { status: 304, .. })` and replace both values on success. Keep the cache scoped to the same session and request, including query parameters.
 
 ## Ticker
 

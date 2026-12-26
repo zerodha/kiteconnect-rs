@@ -51,6 +51,7 @@ pub struct Request {
     query: Vec<(String, String)>,
     body: Body,
     kite_version: &'static str,
+    pub(crate) if_none_match: Option<String>,
 }
 
 impl Request {
@@ -62,6 +63,7 @@ impl Request {
             query: Vec::new(),
             body: Body::None,
             kite_version: "3",
+            if_none_match: None,
         }
     }
 
@@ -157,6 +159,7 @@ impl fmt::Debug for Request {
             .field("query", &redacted_pairs(&self.query))
             .field("body", &self.body)
             .field("kite_version", &self.kite_version)
+            .field("if_none_match", &self.if_none_match.is_some())
             .finish()
     }
 }
@@ -166,6 +169,7 @@ impl fmt::Debug for Request {
 #[non_exhaustive]
 pub struct RawResponse {
     pub(crate) status: u16,
+    pub(crate) etag: Option<String>,
     pub(crate) content_type: Option<String>,
     pub(crate) body: Vec<u8>,
 }
@@ -180,6 +184,11 @@ impl RawResponse {
     #[must_use]
     pub fn content_type(&self) -> Option<&str> {
         self.content_type.as_deref()
+    }
+    /// Returns the HTTP `ETag`, including quotes and any weak prefix.
+    #[must_use]
+    pub fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
     }
     /// Returns the response body bytes.
     #[must_use]

@@ -648,6 +648,7 @@ mod tests {
     fn mf_instruments_fixture_decodes() {
         let response = RawResponse {
             status: 200,
+            etag: None,
             content_type: Some("text/csv".into()),
             body: INSTRUMENTS.as_bytes().to_vec(),
         };
@@ -755,6 +756,7 @@ mod tests {
     fn mf_sips_fixture_missing_status_is_reported_without_relaxing_envelope() {
         let response = RawResponse {
             status: 200,
+            etag: None,
             content_type: Some("application/json".into()),
             body: SIPS.as_bytes().to_vec(),
         };
@@ -1018,6 +1020,7 @@ mod tests {
         let bad = INSTRUMENTS.replacen(",106.8,", ",not-a-price,", 1);
         let response = RawResponse {
             status: 200,
+            etag: None,
             content_type: None,
             body: bad.into_bytes(),
         };
@@ -1031,6 +1034,7 @@ mod tests {
         ));
         let response = RawResponse {
             status: 200,
+            etag: None,
             content_type: Some("application/json".into()),
             body: br#"{"status":"error","error_type":"TokenException","message":"expired"}"#
                 .to_vec(),
