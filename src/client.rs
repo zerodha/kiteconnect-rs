@@ -1,7 +1,7 @@
 use crate::error::error_from_response;
 use crate::http::{API_TIMEOUT, DOWNLOAD_TIMEOUT, user_agent};
 use crate::secret::{AccessToken, validate};
-use crate::{Body, Call, Error, RawResponse, Request, Result};
+use crate::{Body, Call, EntityTag, Error, RawResponse, Request, Result};
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH,
     USER_AGENT,
@@ -219,9 +219,13 @@ impl KiteConnect {
             if request.method() != http::Method::GET {
                 return Err(Error::InvalidInput("If-None-Match requires a GET request"));
             }
+            let (header, tag) = match tag {
+                EntityTag::Http(value) => (IF_NONE_MATCH, value),
+                EntityTag::Kite(value) => (HeaderName::from_static("x-if-none-match"), value),
+            };
             let value = HeaderValue::from_str(tag)
                 .map_err(|_| Error::InvalidInput("invalid If-None-Match header"))?;
-            http_request = http_request.header(IF_NONE_MATCH, value);
+            http_request = http_request.header(header, value);
         }
         if public {
             http_request = http_request.timeout(DOWNLOAD_TIMEOUT);
@@ -244,11 +248,24 @@ impl KiteConnect {
             return Err(error_from_response(response).await);
         }
         let status = response.status().as_u16();
-        let etag = response
-            .headers()
-            .get(ETAG)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .filter(|s| !s.is_empty())
+        };
+        let etag = if let Some(tag) = header("x-etag") {
+            Some(EntityTag::Kite(tag.to_owned()))
+        } else if request.if_none_match.is_some() && header("x-status") == Some("304") {
+            // A conditional GET can report an unchanged resource inside HTTP 200.
+            return Err(Error::Http {
+                status: 304,
+                path: response.url().path().to_owned(),
+            });
+        } else {
+            header(ETAG.as_str()).map(|tag| EntityTag::Http(tag.to_owned()))
+        };
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
@@ -852,15 +869,55 @@ mod tests {
         let client = connect_client(&server.base_url());
         let (orders, etag) = client.orders().with_etag().await.unwrap();
         assert!(orders.is_empty());
-        assert_eq!(etag.as_deref(), Some(tag));
+        assert_eq!(etag, Some(EntityTag::Http(tag.into())));
         assert!(matches!(
             client.orders().if_none_match(etag.unwrap()).await,
             Err(Error::Http { status: 304, .. })
         ));
         let response = client.orders().response().await.unwrap();
-        assert_eq!(response.etag(), Some(tag));
+        assert_eq!(response.etag(), Some(&EntityTag::Http(tag.into())));
         read.assert_calls_async(2).await;
         recheck.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn kite_validator_takes_precedence_and_handles_both_unchanged_responses() {
+        let server = httpmock::MockServer::start_async().await;
+        let client = connect_client(&server.base_url());
+        let initial = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/orders")
+                    .header_missing("x-if-none-match");
+                then.header("etag", "proxy")
+                    .header("x-etag", "book")
+                    .json_body(json!({"status":"success","data":[]}));
+            })
+            .await;
+        let (_, tag) = client.orders().with_etag().await.unwrap();
+        assert_eq!(tag, Some(EntityTag::Kite("book".into())));
+        initial.assert_async().await;
+        for status in [200, 304] {
+            let recheck = server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::GET)
+                        .path("/orders")
+                        .header("x-if-none-match", "book")
+                        .header_missing("if-none-match");
+                    if status == 200 {
+                        then.header("x-status", "304");
+                    } else {
+                        then.status(status);
+                    }
+                })
+                .await;
+            assert!(matches!(
+                client.orders().if_none_match(tag.clone().unwrap()).await,
+                Err(Error::Http { status: 304, .. })
+            ));
+            recheck.assert_async().await;
+            recheck.delete_async().await;
+        }
     }
 
     #[tokio::test]
@@ -873,7 +930,10 @@ mod tests {
                 "*"
             };
             assert!(matches!(
-                client.call(request).if_none_match(tag).await,
+                client
+                    .call(request)
+                    .if_none_match(EntityTag::Http(tag.into()))
+                    .await,
                 Err(Error::InvalidInput(_))
             ));
         }

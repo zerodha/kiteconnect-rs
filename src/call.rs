@@ -1,5 +1,5 @@
 use crate::error::ApiEnvelope;
-use crate::{Error, KiteConnect, RawResponse, Request, Result};
+use crate::{EntityTag, Error, KiteConnect, RawResponse, Request, Result};
 use serde::de::{DeserializeOwned, Error as _};
 use serde_json::Value;
 use std::{
@@ -37,11 +37,11 @@ impl<T> Call<T> {
     pub fn request(&self) -> &Request {
         &self.request
     }
-    /// Sets `If-None-Match` for this GET only. Pass the `ETag` unchanged.
+    /// Sends the matching conditional header on this GET only.
     /// An unchanged response returns `Error::Http { status: 304, .. }`.
     /// Sending this on another method returns [`Error::InvalidInput`].
-    pub fn if_none_match(mut self, etag: impl Into<String>) -> Self {
-        self.request.if_none_match = Some(etag.into());
+    pub fn if_none_match(mut self, etag: EntityTag) -> Self {
+        self.request.if_none_match = Some(etag);
         self
     }
 
@@ -49,7 +49,7 @@ impl<T> Call<T> {
     ///
     /// # Errors
     /// Returns the same errors as awaiting this call.
-    pub async fn with_etag(self) -> Result<(T, Option<String>)> {
+    pub async fn with_etag(self) -> Result<(T, Option<EntityTag>)> {
         let response = self.client.send(&self.request).await?;
         let value = (self.decoder)(&self.client, &response, self.request.path())?;
         Ok((value, response.etag))
