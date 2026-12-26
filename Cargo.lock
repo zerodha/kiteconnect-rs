@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "kiteconnect"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "csv",
