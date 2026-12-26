@@ -1,5 +1,5 @@
 use crate::error::ApiEnvelope;
-use crate::{Error, KiteConnect, RawResponse, Request, Result};
+use crate::{EntityTag, Error, KiteConnect, RawResponse, Request, Result};
 use serde::de::{DeserializeOwned, Error as _};
 use serde_json::Value;
 use std::{
@@ -37,6 +37,24 @@ impl<T> Call<T> {
     pub fn request(&self) -> &Request {
         &self.request
     }
+    /// Sends the matching conditional header on this GET only.
+    /// An unchanged response returns `Error::Http { status: 304, .. }`.
+    /// Sending this on another method returns [`Error::InvalidInput`].
+    pub fn if_none_match(mut self, etag: EntityTag) -> Self {
+        self.request.if_none_match = Some(etag);
+        self
+    }
+
+    /// Decodes the result as usual and also returns the server's `ETag`, if present.
+    ///
+    /// # Errors
+    /// Returns the same errors as awaiting this call.
+    pub async fn with_etag(self) -> Result<(T, Option<EntityTag>)> {
+        let response = self.client.send(&self.request).await?;
+        let value = (self.decoder)(&self.client, &response, self.request.path())?;
+        Ok((value, response.etag))
+    }
+
     /// Sends the request and returns the envelope's `data` as JSON, with no typed decoding.
     ///
     /// # Errors
@@ -136,6 +154,7 @@ mod tests {
         ] {
             let response = RawResponse {
                 status: 200,
+                etag: None,
                 content_type: None,
                 body: body.as_bytes().to_vec(),
             };
@@ -168,6 +187,7 @@ mod tests {
         ] {
             let response = RawResponse {
                 status: 200,
+                etag: None,
                 content_type: None,
                 body: body.as_bytes().to_vec(),
             };
@@ -175,6 +195,7 @@ mod tests {
         }
         let response = RawResponse {
             status: 403,
+            etag: None,
             content_type: None,
             body: br#"{"status":"error","message":"Token expired","error_type":"TokenException"}"#
                 .to_vec(),
@@ -185,6 +206,7 @@ mod tests {
         ));
         let response = RawResponse {
             status: 200,
+            etag: None,
             content_type: None,
             body: b"invalid json".to_vec(),
         };

@@ -28,7 +28,7 @@ pub use client::{DEFAULT_BASE_URL, KiteConnect, KiteConnectBuilder};
 pub use enums::{Exchange, OrderType, Product, TransactionType, Validity, Variety};
 pub use error::{Error, Result};
 pub use orders::{Order, OrderChild, OrderChildError, OrderParams, OrderResponse, Trade};
-pub use request::{Body, RawResponse, Request};
+pub use request::{Body, EntityTag, RawResponse, Request};
 pub use secret::{AccessToken, ApiSecret, RefreshToken};
 pub use ticker::{
     CloseReason, DEFAULT_TICKER_URL, KiteTicker, Mode, Tick, TickerBuilder, TickerEvent,

@@ -1,9 +1,10 @@
 use crate::error::error_from_response;
 use crate::http::{API_TIMEOUT, DOWNLOAD_TIMEOUT, user_agent};
 use crate::secret::{AccessToken, validate};
-use crate::{Body, Call, Error, RawResponse, Request, Result};
+use crate::{Body, Call, EntityTag, Error, RawResponse, Request, Result};
 use reqwest::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH,
+    USER_AGENT,
 };
 use serde_json::Value;
 use std::{fmt, sync::Arc, time::Duration};
@@ -214,6 +215,18 @@ impl KiteConnect {
             .header(ACCEPT, "application/json")
             .header("X-Kite-Version", request.kite_version_header())
             .query(request.query_pairs());
+        if let Some(tag) = &request.if_none_match {
+            if request.method() != http::Method::GET {
+                return Err(Error::InvalidInput("If-None-Match requires a GET request"));
+            }
+            let (header, tag) = match tag {
+                EntityTag::Http(value) => (IF_NONE_MATCH, value),
+                EntityTag::Kite(value) => (HeaderName::from_static("x-if-none-match"), value),
+            };
+            let value = HeaderValue::from_str(tag)
+                .map_err(|_| Error::InvalidInput("invalid If-None-Match header"))?;
+            http_request = http_request.header(header, value);
+        }
         if public {
             http_request = http_request.timeout(DOWNLOAD_TIMEOUT);
         } else if let Some(token) = &self.access_token {
@@ -235,6 +248,24 @@ impl KiteConnect {
             return Err(error_from_response(response).await);
         }
         let status = response.status().as_u16();
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .filter(|s| !s.is_empty())
+        };
+        let etag = if let Some(tag) = header("x-etag") {
+            Some(EntityTag::Kite(tag.to_owned()))
+        } else if request.if_none_match.is_some() && header("x-status") == Some("304") {
+            // A conditional GET can report an unchanged resource inside HTTP 200.
+            return Err(Error::Http {
+                status: 304,
+                path: response.url().path().to_owned(),
+            });
+        } else {
+            header(ETAG.as_str()).map(|tag| EntityTag::Http(tag.to_owned()))
+        };
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
@@ -243,6 +274,7 @@ impl KiteConnect {
         let body = response.bytes().await.map_err(transport_error)?.into();
         Ok(RawResponse {
             status,
+            etag,
             content_type,
             body,
         })
@@ -811,6 +843,100 @@ mod tests {
             json!({"extra":[null,true,42,"field"],"user_id":"AB1234"})
         );
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn conditional_get_keeps_the_etag_on_one_call() {
+        let server = httpmock::MockServer::start_async().await;
+        let tag = r#"W/"orders-1""#;
+        let read = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/orders")
+                    .header_missing("if-none-match");
+                then.header("etag", tag)
+                    .json_body(json!({"status":"success","data":[]}));
+            })
+            .await;
+        let recheck = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/orders")
+                    .header("if-none-match", tag);
+                then.status(304);
+            })
+            .await;
+        let client = connect_client(&server.base_url());
+        let (orders, etag) = client.orders().with_etag().await.unwrap();
+        assert!(orders.is_empty());
+        assert_eq!(etag, Some(EntityTag::Http(tag.into())));
+        assert!(matches!(
+            client.orders().if_none_match(etag.unwrap()).await,
+            Err(Error::Http { status: 304, .. })
+        ));
+        let response = client.orders().response().await.unwrap();
+        assert_eq!(response.etag(), Some(&EntityTag::Http(tag.into())));
+        read.assert_calls_async(2).await;
+        recheck.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn kite_validator_takes_precedence_and_handles_both_unchanged_responses() {
+        let server = httpmock::MockServer::start_async().await;
+        let client = connect_client(&server.base_url());
+        let initial = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/orders")
+                    .header_missing("x-if-none-match");
+                then.header("etag", "proxy")
+                    .header("x-etag", "book")
+                    .json_body(json!({"status":"success","data":[]}));
+            })
+            .await;
+        let (_, tag) = client.orders().with_etag().await.unwrap();
+        assert_eq!(tag, Some(EntityTag::Kite("book".into())));
+        initial.assert_async().await;
+        for status in [200, 304] {
+            let recheck = server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::GET)
+                        .path("/orders")
+                        .header("x-if-none-match", "book")
+                        .header_missing("if-none-match");
+                    if status == 200 {
+                        then.header("x-status", "304");
+                    } else {
+                        then.status(status);
+                    }
+                })
+                .await;
+            assert!(matches!(
+                client.orders().if_none_match(tag.clone().unwrap()).await,
+                Err(Error::Http { status: 304, .. })
+            ));
+            recheck.assert_async().await;
+            recheck.delete_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_get_rejects_writes_and_invalid_headers() {
+        let client = connect_client("http://localhost:1");
+        for request in [Request::post("/orders"), Request::get("/orders")] {
+            let tag = if request.method() == http::Method::GET {
+                "a\nb"
+            } else {
+                "*"
+            };
+            assert!(matches!(
+                client
+                    .call(request)
+                    .if_none_match(EntityTag::Http(tag.into()))
+                    .await,
+                Err(Error::InvalidInput(_))
+            ));
+        }
     }
 
     #[tokio::test]

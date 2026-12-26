@@ -40,6 +40,15 @@ impl fmt::Debug for Body {
     }
 }
 
+/// A response validator paired with its conditional request header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntityTag {
+    /// Standard `ETag`, echoed in `If-None-Match`.
+    Http(String),
+    /// Kite `X-ETag`, echoed in `X-If-None-Match`.
+    Kite(String),
+}
+
 /// A Kite API request: method, path, query, body and `X-Kite-Version` header.
 ///
 /// `Debug` hides the values of secret keys in the query and the form.
@@ -51,6 +60,7 @@ pub struct Request {
     query: Vec<(String, String)>,
     body: Body,
     kite_version: &'static str,
+    pub(crate) if_none_match: Option<EntityTag>,
 }
 
 impl Request {
@@ -62,6 +72,7 @@ impl Request {
             query: Vec::new(),
             body: Body::None,
             kite_version: "3",
+            if_none_match: None,
         }
     }
 
@@ -157,6 +168,7 @@ impl fmt::Debug for Request {
             .field("query", &redacted_pairs(&self.query))
             .field("body", &self.body)
             .field("kite_version", &self.kite_version)
+            .field("if_none_match", &self.if_none_match.is_some())
             .finish()
     }
 }
@@ -166,6 +178,7 @@ impl fmt::Debug for Request {
 #[non_exhaustive]
 pub struct RawResponse {
     pub(crate) status: u16,
+    pub(crate) etag: Option<EntityTag>,
     pub(crate) content_type: Option<String>,
     pub(crate) body: Vec<u8>,
 }
@@ -180,6 +193,11 @@ impl RawResponse {
     #[must_use]
     pub fn content_type(&self) -> Option<&str> {
         self.content_type.as_deref()
+    }
+    /// Returns the validator with its original header type and value.
+    #[must_use]
+    pub fn etag(&self) -> Option<&EntityTag> {
+        self.etag.as_ref()
     }
     /// Returns the response body bytes.
     #[must_use]
